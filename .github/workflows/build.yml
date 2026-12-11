@@ -1,0 +1,104 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or full commit SHA of master to build
+        required: true
+        default: master
+      debug_logs:
+        description: Enable debug logs in the APK
+        type: boolean
+        default: false
+      notify:
+        description: Send the result to the Telegram group
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SRC: src
+      ARCH: arm64-v8a
+    steps:
+      - name: Checkout ci tooling
+        uses: actions/checkout@v7
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Disk usage report
+        run: |
+          df -h / /mnt 2>/dev/null || df -h /
+          sudo du -sh /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache /usr/local/share/powershell /usr/share/swift 2>/dev/null || true
+          docker system df || true
+
+      - name: Read version
+        id: version
+        run: |
+          name=$(sed -n 's/^APP_VERSION_NAME=//p' "$SRC/gradle.properties")
+          code=$(sed -n 's/^APP_VERSION_CODE=//p' "$SRC/gradle.properties")
+          sha=$(git -C "$SRC" rev-parse --short HEAD)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Telegram $name ($code), $ARCH, commit $sha"
+
+      - name: Apply patches
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          DEBUG_LOGS: ${{ inputs.debug_logs && '1' || '0' }}
+        run: |
+          if [[ -z "$TG_API_ID" || -z "$TG_API_HASH" ]]; then
+            echo "::error::Secrets TG_API_ID / TG_API_HASH are not set"
+            exit 1
+          fi
+          ci/ci/patch.sh "$SRC" 2>&1 | tee patch.log
+
+      - name: Show patched diff
+        run: |
+          git -C "$SRC" diff --stat
+          git -C "$SRC" diff -- . ':(exclude)**/BuildVars.java'
+
+      - name: Send to Telegram
+        if: ${{ always() && inputs.notify }}
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          JOB_STATUS: ${{ job.status }}
+          VERSION: ${{ steps.version.outputs.name }} (${{ steps.version.outputs.code }})
+          COMMIT: ${{ steps.version.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ -z "$TG_BOT_TOKEN" || -z "$TG_CHAT_ID" ]]; then
+            echo "::warning::Secrets TG_BOT_TOKEN / TG_CHAT_ID are not set, skipping"
+            exit 0
+          fi
+          [[ -f patch.log ]] || echo "patcher did not run" > patch.log
+          caption=$(printf 'Telegram %s, %s\ncommit %s\npatch-only test: %s\n%s' \
+            "$VERSION" "$ARCH" "$COMMIT" "$JOB_STATUS" "$RUN_URL")
+          curl -sS --fail-with-body \
+            "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
+            --form-string "chat_id=${TG_CHAT_ID}" \
+            --form-string "caption=${caption}" \
+            -F "document=@patch.log;filename=patch-${COMMIT}.log"
