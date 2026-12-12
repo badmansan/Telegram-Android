@@ -24,12 +24,13 @@ defaults:
     shell: bash
 
 jobs:
-  patch:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 240
     env:
       SRC: src
       ARCH: arm64-v8a
+      APK_OUT: TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk
     steps:
       - name: Checkout ci tooling
         uses: actions/checkout@v7
@@ -43,13 +44,12 @@ jobs:
           ref: ${{ inputs.ref }}
           path: src
           fetch-depth: 1
+          submodules: recursive
           persist-credentials: false
 
       - name: Disk usage report
         run: |
-          df -h / /mnt 2>/dev/null || df -h /
-          sudo du -sh /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache /usr/local/share/powershell /usr/share/swift 2>/dev/null || true
+          df -h /
           docker system df || true
 
       - name: Read version
@@ -63,29 +63,108 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Telegram $name ($code), $ARCH, commit $sha"
 
+      - name: Check secrets
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          missing=()
+          for name in TG_API_ID TG_API_HASH KEYSTORE_BASE64 KEYSTORE_PASSWORD; do
+            [[ -n "${!name}" ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing secrets: ${missing[*]}"
+            exit 1
+          fi
+
       - name: Apply patches
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           DEBUG_LOGS: ${{ inputs.debug_logs && '1' || '0' }}
-        run: |
-          if [[ -z "$TG_API_ID" || -z "$TG_API_HASH" ]]; then
-            echo "::error::Secrets TG_API_ID / TG_API_HASH are not set"
-            exit 1
-          fi
-          ci/ci/patch.sh "$SRC" 2>&1 | tee patch.log
+        run: ci/ci/patch.sh "$SRC" 2>&1 | tee patch.log
 
       - name: Show patched diff
         run: |
           git -C "$SRC" diff --stat
           git -C "$SRC" diff -- . ':(exclude)**/BuildVars.java'
 
-      - name: Send to Telegram
-        if: ${{ always() && inputs.notify }}
+      - name: Build Docker image
+        run: docker build --progress=plain -t tg-build "$SRC"
+
+      - name: Restore keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          base64 -d <<< "$KEYSTORE_BASE64" > "$RUNNER_TEMP/release.keystore"
+          chmod 644 "$RUNNER_TEMP/release.keystore"
+
+      - name: Build APK
+        env:
+          ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS: tg
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/$SRC":/home/source \
+            -v "$RUNNER_TEMP/release.keystore":/home/source/TMessagesProj/config/release.keystore:ro \
+            -e ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD \
+            -e ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD \
+            -e ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS \
+            -w /home/source \
+            tg-build \
+            gradle --parallel :TMessagesProj_AppStandalone:assembleAfatStandalone
+
+      - name: Verify APK
+        id: apk
+        env:
+          FILE_NAME: telegram-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}-arm64-v8a.apk
+        run: |
+          cp "$SRC/$APK_OUT" "$FILE_NAME"
+          docker run --rm -v "$PWD":/w -w /w tg-build bash -c \
+            "\$ANDROID_HOME/build-tools/36.0.0/apksigner verify --print-certs '$FILE_NAME'"
+          size=$(stat -c %s "$FILE_NAME")
+          echo "APK size: $size bytes"
+          echo "file=$FILE_NAME" >> "$GITHUB_OUTPUT"
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          df -h /
+
+      - name: Send APK to Telegram
+        if: ${{ success() && inputs.notify }}
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          JOB_STATUS: ${{ job.status }}
+          VERSION: ${{ steps.version.outputs.name }} (${{ steps.version.outputs.code }})
+          COMMIT: ${{ steps.version.outputs.sha }}
+          DEBUG: ${{ inputs.debug_logs && 'on' || 'off' }}
+          FILE: ${{ steps.apk.outputs.file }}
+          SIZE: ${{ steps.apk.outputs.size }}
+        run: |
+          if [[ -z "$TG_BOT_TOKEN" || -z "$TG_CHAT_ID" ]]; then
+            echo "::warning::Secrets TG_BOT_TOKEN / TG_CHAT_ID are not set, skipping"
+            exit 0
+          fi
+          if (( SIZE > 50 * 1024 * 1024 )); then
+            echo "::error::APK is $SIZE bytes, Bot API upload limit is 50 MB"
+            exit 1
+          fi
+          patches=$(awk '/^patched /{f=$2; sub(/.*\//,"",f); $1=$2=""; sub(/^ +/,""); print "• " f " " $0}' patch.log \
+            | grep -v 'own-api:\(id\|hash\)')
+          caption=$(printf 'Telegram %s\n%s, commit %s, debug logs: %s\n\n%s' \
+            "$VERSION" "$ARCH" "$COMMIT" "$DEBUG" "$patches")
+          curl -sS --fail-with-body \
+            "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
+            --form-string "chat_id=${TG_CHAT_ID}" \
+            --form-string "caption=${caption:0:1024}" \
+            -F "document=@${FILE}"
+
+      - name: Report failure to Telegram
+        if: ${{ failure() && inputs.notify }}
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           VERSION: ${{ steps.version.outputs.name }} (${{ steps.version.outputs.code }})
           COMMIT: ${{ steps.version.outputs.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -95,8 +174,8 @@ jobs:
             exit 0
           fi
           [[ -f patch.log ]] || echo "patcher did not run" > patch.log
-          caption=$(printf 'Telegram %s, %s\ncommit %s\npatch-only test: %s\n%s' \
-            "$VERSION" "$ARCH" "$COMMIT" "$JOB_STATUS" "$RUN_URL")
+          caption=$(printf 'Build FAILED: Telegram %s, %s, commit %s\n%s' \
+            "$VERSION" "$ARCH" "$COMMIT" "$RUN_URL")
           curl -sS --fail-with-body \
             "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
             --form-string "chat_id=${TG_CHAT_ID}" \
