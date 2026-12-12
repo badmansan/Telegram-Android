@@ -32,6 +32,9 @@ jobs:
       ARCH: arm64-v8a
       APK_OUT: TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk
     steps:
+      - name: Record start time
+        run: echo "START_TS=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout ci tooling
         uses: actions/checkout@v7
         with:
@@ -152,8 +155,10 @@ jobs:
           fi
           patches=$(awk '/^patched /{f=$2; sub(/.*\//,"",f); $1=$2=""; sub(/^ +/,""); print "• " f " " $0}' patch.log \
             | grep -v 'own-api:\(id\|hash\)')
-          caption=$(printf 'Telegram %s\n%s, commit %s, debug logs: %s\n\n%s' \
-            "$VERSION" "$ARCH" "$COMMIT" "$DEBUG" "$patches")
+          elapsed=$(( $(date +%s) - START_TS ))
+          duration=$(printf '%dh %02dm %02ds' $((elapsed / 3600)) $((elapsed % 3600 / 60)) $((elapsed % 60)))
+          caption=$(printf 'Telegram %s\n%s, commit %s, debug logs: %s\nbuild time: %s\n\n%s' \
+            "$VERSION" "$ARCH" "$COMMIT" "$DEBUG" "$duration" "$patches")
           curl -sS --fail-with-body \
             "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
             --form-string "chat_id=${TG_CHAT_ID}" \
@@ -174,8 +179,10 @@ jobs:
             exit 0
           fi
           [[ -f patch.log ]] || echo "patcher did not run" > patch.log
-          caption=$(printf 'Build FAILED: Telegram %s, %s, commit %s\n%s' \
-            "$VERSION" "$ARCH" "$COMMIT" "$RUN_URL")
+          elapsed=$(( $(date +%s) - START_TS ))
+          duration=$(printf '%dh %02dm %02ds' $((elapsed / 3600)) $((elapsed % 3600 / 60)) $((elapsed % 60)))
+          caption=$(printf 'Build FAILED: Telegram %s, %s, commit %s\nfailed after: %s\n%s' \
+            "$VERSION" "$ARCH" "$COMMIT" "$duration" "$RUN_URL")
           curl -sS --fail-with-body \
             "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendDocument" \
             --form-string "chat_id=${TG_CHAT_ID}" \
